@@ -1855,6 +1855,14 @@ camera.
   (`BAMBU_STUDIO_APP`), not by its registered display name ("Bambu
   Studio") - `open -a "Bambu Studio"` failed right after a fresh install
   because Launch Services hadn't indexed it yet. Also macOS-only.
+- The bridge caches its `Printer` connection for the life of the MCP
+  server process. If the printer's access code gets regenerated (e.g. to
+  clear a stuck FTP login - an FTP `530` that a direct `curl` against the
+  printer resolves but the bridge keeps failing is the tell), editing
+  `~/.bambu/.env` alone won't fix it: `_get_printer()` now reconnects
+  automatically when the on-disk IP/access code/serial no longer match
+  what the cached connection was built with, but the already-running MCP
+  server still needs a restart (or reconnect) to load that fix itself.
 
 ## Roadmap
 
