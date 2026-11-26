@@ -75,3 +75,4 @@ def collect_diff(repo_path: str) -> tuple[str, str | None]:
     if diff.returncode != 0:
         return "", f"Error running git diff: {diff.stderr.strip()}"
     return diff.stdout + untracked_diff(repo_path), None
+# @iplxec
