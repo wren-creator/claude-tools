@@ -531,6 +531,64 @@ Every call is logged to `linkedin_log.jsonl` (gitignored) as an audit trail.
   month's version have come back with a 426 NONEXISTENT_VERSION error, while
   the previous month's version is always already rolled out.
 
+## screen-record-bridge
+
+Lets Claude drive its own screen recording directly, as the first step
+ahead of `youtube-bridge`'s transcribe/cut pipeline: start a capture, run a
+live demo on screen, stop it, hand the raw file off to `transcribe_video` +
+`cut_video`.
+
+- `start_recording(output_path="", framerate=12)` — starts `ffmpeg`
+  (avfoundation) capturing the whole screen in the background, video only,
+  no audio. Finds the screen capture device automatically rather than
+  hardcoding its index, since that can shift machine to machine. Defaults
+  to `~/Movies/screen-recordings/recording_<timestamp>.mov` if no path is
+  given. Only one recording can run at a time.
+- `stop_recording()` — sends `SIGINT` (ffmpeg's clean-quit signal) and waits
+  for it to exit so the file's trailer is written properly, then reports the
+  final duration and size via `ffprobe`. Never kill the process another way,
+  that leaves an unplayable file with no index.
+- `recording_status()` — reports whether a recording is in progress, for how
+  long, and to which file.
+
+Captures the *entire* screen, not one window or app — anything else visible
+or audible for the duration (other windows, notifications) ends up in the
+recording too. Close or hide anything that shouldn't be on camera first.
+
+Every call is logged to `screen_record_log.jsonl` (gitignored). The active
+process is tracked both in memory (so `stop_recording` can `wait()` on the
+real `Popen` handle and let the OS reap it properly) and in
+`screen_record_state.json` on disk, so `recording_status` and a restarted
+server can still tell what's running — though if this server process itself
+restarts mid-recording, `stop_recording` falls back to signaling the bare
+pid, which can't fully distinguish a zombie from one still running.
+
+### Setup
+
+1. `ffmpeg` already covers this (no extra dependency beyond what
+   `youtube-bridge` needs).
+2. Grant Screen Recording permission to whichever app launches this
+   session's shell (Terminal, iTerm, VS Code, etc.) under System Settings >
+   Privacy & Security > Screen Recording. This tool can't grant that itself
+   — without it, captures come back as black frames or fail outright.
+3. Register the server with Claude Code:
+   ```
+   claude mcp add -s user screen-record-bridge -- \
+     ~/git/claude-tools/.venv/bin/python ~/git/claude-tools/screen_record_bridge.py
+   ```
+4. Restart Claude Code / reload the window.
+
+### Notes
+
+- `-pix_fmt yuv420p` passed directly makes ffmpeg demand that pixel format
+  from the avfoundation input itself, which this capture device doesn't
+  support (only `uyvy422`/`yuyv422`/`nv12`/`0rgb`/`bgr0`) and fails
+  instantly. Using `-vf format=yuv420p` instead forces the conversion
+  downstream of capture via swscale, which works.
+- Screen-only, no audio by design — a mic capture would be hot for the
+  whole recording and catch anything said in the room, not just narration
+  over the demo. Revisit if narrated takes end up wanted.
+
 ## youtube-bridge
 
 Exposes five tools for a solo-creator video pipeline: transcribe a raw
@@ -1892,6 +1950,12 @@ camera.
       auto-escaping reserved characters before every post/update.
 - [x] linkedin-bridge: add `update_linkedin_post` / `delete_linkedin_post` —
       both work with the `w_member_social` scope this app already has.
+- [x] Add `screen-record-bridge`: start/stop/status for a whole-screen,
+      video-only ffmpeg capture Claude drives directly, feeding straight
+      into `youtube-bridge`'s transcribe/cut pipeline. Verified end-to-end
+      (start, 2s capture, clean stop, valid h264 output) on 2026-12-02;
+      fixed a `-pix_fmt` vs. avfoundation input mismatch and a zombie-pid
+      false positive in `stop_recording` found during that test.
 - [x] Add `youtube-bridge`: transcribe/tighten/cut a raw recording, then
       queue it for scheduled upload (YouTube's own `publishAt`, no daemon)
       with source files auto-moved to `posted/`. Upload/OAuth path verified
