@@ -16,12 +16,17 @@ mcp = FastMCP("ollama-bridge")
 LOG_PATH = Path(__file__).parent / "ollama_log.jsonl"
 CACHE_PATH = Path(__file__).parent / "prefilter_cache.json"
 CACHE_MAX = 200
-OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+# Still named OLLAMA_* for compatibility with anyone who already has these
+# set -- points at a llama-server instance now, not Ollama. See
+# com.britley.llamacpp.coder.plist (port 8082, -c 24576, matches LOG_NUM_CTX).
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:8082")
 OLLAMA_TIMEOUT = int(os.environ.get("OLLAMA_TIMEOUT", "60"))
 MAX_CONTEXT_CHARS = 20_000  # local 7B models have far less usable context than Gemini
 MAX_LOG_CHARS = 40_000  # logs run longer than diffs but still need a hard ceiling
 MAX_CHUNKS = 8  # bounds a huge diff to ~8 model calls instead of an unbounded wait
 DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5-coder:7b")
+# llama-server's context size is fixed at process start (-c), not per-request --
+# num_ctx is accepted here for backward compatibility but has no effect anymore.
 DEFAULT_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "8192"))
 LOG_NUM_CTX = 24576  # generous headroom over MAX_LOG_CHARS even at a dense ~2 chars/token
 
@@ -142,23 +147,16 @@ def _resolve_in_repo(repo_path: str, path: str) -> Path | None:
 
 
 def _call_ollama(prompt: str, model: str, num_ctx: int = DEFAULT_NUM_CTX) -> str:
+    # num_ctx is accepted for backward compatibility but ignored -- a
+    # llama-server's context size is fixed at process start (-c), there's
+    # no per-request override the way Ollama's options.num_ctx had.
     payload = json.dumps({
         "model": model,
-        "prompt": prompt,
-        "stream": False,
-        "options": {
-            # Ollama defaults num_ctx to 2048 tokens regardless of the
-            # model's real max - a prompt near the truncation ceiling would
-            # get silently left-truncated, dropping the instructions
-            # entirely. Callers pass a num_ctx that comfortably covers
-            # their own truncation limit plus the instructions, within
-            # every installed model's own context_length.
-            "num_ctx": num_ctx,
-            "temperature": 0.0,  # deterministic, repeatable triage
-        },
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.0,  # deterministic, repeatable triage
     }).encode()
     req = urllib.request.Request(
-        f"{OLLAMA_HOST}/api/generate",
+        f"{OLLAMA_HOST.rstrip('/')}/v1/chat/completions",
         data=payload,
         headers={"Content-Type": "application/json"},
     )
@@ -166,25 +164,31 @@ def _call_ollama(prompt: str, model: str, num_ctx: int = DEFAULT_NUM_CTX) -> str
         with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:
             body = json.loads(resp.read())
     except urllib.error.HTTPError as e:
-        return f"Error calling Ollama: HTTP {e.code} - {e.read().decode(errors='replace')}"
+        return f"Error calling local model: HTTP {e.code} - {e.read().decode(errors='replace')}"
     except urllib.error.URLError as e:
         # socket.timeout is a TimeoutError subclass and also an OSError -
-        # check it first, or a slow-but-reachable Ollama gets mislabeled as
+        # check it first, or a slow-but-reachable server gets mislabeled as
         # "not reachable" instead of "timed out".
         if isinstance(e.reason, TimeoutError):
-            return f"Error calling Ollama: timed out after {OLLAMA_TIMEOUT}s"
+            return f"Error calling local model: timed out after {OLLAMA_TIMEOUT}s"
         if isinstance(e.reason, OSError):
             return (
-                f"Error calling Ollama: not reachable at {OLLAMA_HOST} - "
-                "is `ollama serve` running?"
+                f"Error calling local model: not reachable at {OLLAMA_HOST} - "
+                "is the llama-server (com.britley.llamacpp.coder) running?"
             )
-        return f"Error calling Ollama: {e.reason}"
+        return f"Error calling local model: {e.reason}"
     except TimeoutError:
-        return f"Error calling Ollama: timed out after {OLLAMA_TIMEOUT}s"
+        return f"Error calling local model: timed out after {OLLAMA_TIMEOUT}s"
 
     if "error" in body:
-        return f"Error calling Ollama: {body['error']}"
-    return body.get("response", "").strip()
+        err = body["error"]
+        msg = err.get("message", str(err)) if isinstance(err, dict) else err
+        return f"Error calling local model: {msg}"
+    try:
+        content = body["choices"][0]["message"]["content"]
+    except (KeyError, IndexError):
+        return f"Error calling local model: unexpected response shape: {body}"
+    return (content or "").strip()
 
 
 def _cache_load() -> dict:

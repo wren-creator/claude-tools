@@ -156,26 +156,29 @@ calls had failed (four 503s, one 429), which is what this covers.
 
 ## ollama-bridge
 
-Exposes three tools backed by a locally running [Ollama](https://ollama.com)
-instance:
+Still named for Ollama (kept the filename and `OLLAMA_*` env vars so
+nothing importing it had to change), but as of 2026-12-09 it talks to a
+local [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`
+instead, not Ollama. Exposes three tools backed by that local model:
 
 - `prefilter_diff(repo_path, model="qwen2.5-coder:7b")` — runs `git diff` in
-  `repo_path` and sends it to a local Ollama model for a cheap first-pass
+  `repo_path` and sends it to the local model for a cheap first-pass
   triage before spending a `review_diff` (Gemini) call on it. The response
   starts with `CLEAN:` or `FLAGGED:` — only escalate to `review_diff` when
-  it's `FLAGGED`, or when this tool errors (e.g. Ollama isn't running); never
-  skip review outright just because the local pass errored. It reviews
-  untracked (new, not yet `git add`ed) files too, skips lockfiles, minified
-  bundles, images/archives and deleted files, splits a big diff per file
-  (up to 8 chunks) instead of head-truncating it, and treats any reply that
-  isn't a clean `CLEAN`/`FLAGGED` as `FLAGGED` so it fails safe. If more than
-  8 chunks are needed it says so and escalates. `prefilter_recall_test.py`
-  plants 8 real bugs and 4 harmless edits in throwaway repos and reports
-  recall and false positives (2026-09-24: 8/8 caught, 0/4 false positives,
-  needs Ollama running).
+  it's `FLAGGED`, or when this tool errors (e.g. the llama-server isn't
+  running); never skip review outright just because the local pass
+  errored. It reviews untracked (new, not yet `git add`ed) files too,
+  skips lockfiles, minified bundles, images/archives and deleted files,
+  splits a big diff per file (up to 8 chunks) instead of head-truncating
+  it, and treats any reply that isn't a clean `CLEAN`/`FLAGGED` as
+  `FLAGGED` so it fails safe. If more than 8 chunks are needed it says so
+  and escalates. `prefilter_recall_test.py` plants 8 real bugs and 4
+  harmless edits in throwaway repos and reports recall and false positives
+  (2026-09-24, against Ollama: 8/8 caught, 0/4 false positives — not
+  re-run since the llama.cpp swap).
 - `triage_log(repo_path, log_path, model="qwen2.5-coder:7b")` — reads a
   build/test log already written to disk (redirect a failing command's
-  output first, e.g. `cmd > out.log 2>&1`) and sends it to a local Ollama
+  output first, e.g. `cmd > out.log 2>&1`) and sends it to the local
   model to pull out just the root failure (`FILE:`/`ERROR:`/`CONTEXT:`),
   instead of reading the whole raw log directly. Returns `NO FAILURE
   FOUND.` for a clean run. `log_path` must resolve inside `repo_path`
@@ -184,7 +187,7 @@ instance:
 - `triage_transcript(repo_path, transcript_path, model="qwen2.5-coder:7b")`
   — reads a transcript JSON file already written by `youtube-bridge`'s
   `transcribe_video` (a list of `{start, end, text}` segments) and sends it
-  to a local Ollama model to flag likely restarts, filler-heavy stretches,
+  to the local model to flag likely restarts, filler-heavy stretches,
   and dead air, instead of reading the whole transcript closely to spot
   them. Returns `[MM:SS-MM:SS]` timestamps with a one-line reason each, or
   `CLEAN: ...` if nothing stands out. Same `repo_path`/`transcript_path`
@@ -195,14 +198,18 @@ Every call is logged to `ollama_log.jsonl` (gitignored) as an audit trail.
 
 ### Setup
 
-1. Install [Ollama](https://ollama.com) and pull a coding-capable model:
+1. Install [llama.cpp](https://github.com/ggml-org/llama.cpp)
+   (`brew install llama.cpp` on a Mac) and run a `llama-server` with a
+   coding-capable GGUF model loaded, e.g.:
    ```
-   ollama pull qwen2.5-coder:7b
+   llama-server -m qwen2.5-coder-7b.gguf --host 127.0.0.1 --port 8082
    ```
+   Point `OLLAMA_HOST` at it if it's not on the default
+   `http://localhost:8082`.
 2. This tool has no new dependency beyond what's already in
-   `requirements.txt` — it talks to Ollama's local REST API with the
-   standard library's `urllib`, consistent with the rest of this repo's
-   bridges.
+   `requirements.txt` — it talks to the llama-server's OpenAI-compatible
+   `/v1/chat/completions` with the standard library's `urllib`, consistent
+   with the rest of this repo's bridges.
 3. Register the server with Claude Code (user scope):
    ```
    claude mcp add ollama-bridge --scope user -- \
@@ -222,12 +229,13 @@ Every call is logged to `ollama_log.jsonl` (gitignored) as an audit trail.
 - Reuses `review_diff`'s own diff-selection order (vs HEAD, then staged
   `--cached`, then plain unstaged) so both tools always look at the same
   diff.
-- `_call_ollama` sets an explicit `num_ctx: 8192` on every request. Ollama
-  defaults to 2048 regardless of the model's real context length, which
-  would silently left-truncate any diff near `MAX_CONTEXT_CHARS` and drop
-  `PREFILTER_INSTRUCTIONS` entirely — caught by `review_diff` on this
-  tool's own first commit before it ever shipped. `temperature: 0.0` is set
-  alongside it for a more consistent CLEAN/FLAGGED verdict.
+- `num_ctx` is still accepted on `_call_ollama` for backward compatibility,
+  but has no effect anymore — a llama-server's context size is fixed at
+  process start (`-c`), there's no per-request override the way Ollama's
+  `options.num_ctx` had. Size the server's `-c` to cover
+  `MAX_CONTEXT_CHARS`/`LOG_NUM_CTX` yourself when you start it.
+  `temperature: 0.0` is still sent on every request for a consistent
+  CLEAN/FLAGGED verdict.
 - Verified end-to-end against this repo's own pending `README.md` diff on
   2026-07-24: `prefilter_diff` picked up the real diff and returned a
   `CLEAN` verdict from `qwen2.5-coder:7b` running locally — call and
@@ -530,6 +538,64 @@ Every call is logged to `linkedin_log.jsonl` (gitignored) as an audit trail.
   production right at the start of that month, requests using the current
   month's version have come back with a 426 NONEXISTENT_VERSION error, while
   the previous month's version is always already rolled out.
+
+## screen-record-bridge
+
+Lets Claude drive its own screen recording directly, as the first step
+ahead of `youtube-bridge`'s transcribe/cut pipeline: start a capture, run a
+live demo on screen, stop it, hand the raw file off to `transcribe_video` +
+`cut_video`.
+
+- `start_recording(output_path="", framerate=12)` — starts `ffmpeg`
+  (avfoundation) capturing the whole screen in the background, video only,
+  no audio. Finds the screen capture device automatically rather than
+  hardcoding its index, since that can shift machine to machine. Defaults
+  to `~/Movies/screen-recordings/recording_<timestamp>.mov` if no path is
+  given. Only one recording can run at a time.
+- `stop_recording()` — sends `SIGINT` (ffmpeg's clean-quit signal) and waits
+  for it to exit so the file's trailer is written properly, then reports the
+  final duration and size via `ffprobe`. Never kill the process another way,
+  that leaves an unplayable file with no index.
+- `recording_status()` — reports whether a recording is in progress, for how
+  long, and to which file.
+
+Captures the *entire* screen, not one window or app — anything else visible
+or audible for the duration (other windows, notifications) ends up in the
+recording too. Close or hide anything that shouldn't be on camera first.
+
+Every call is logged to `screen_record_log.jsonl` (gitignored). The active
+process is tracked both in memory (so `stop_recording` can `wait()` on the
+real `Popen` handle and let the OS reap it properly) and in
+`screen_record_state.json` on disk, so `recording_status` and a restarted
+server can still tell what's running — though if this server process itself
+restarts mid-recording, `stop_recording` falls back to signaling the bare
+pid, which can't fully distinguish a zombie from one still running.
+
+### Setup
+
+1. `ffmpeg` already covers this (no extra dependency beyond what
+   `youtube-bridge` needs).
+2. Grant Screen Recording permission to whichever app launches this
+   session's shell (Terminal, iTerm, VS Code, etc.) under System Settings >
+   Privacy & Security > Screen Recording. This tool can't grant that itself
+   — without it, captures come back as black frames or fail outright.
+3. Register the server with Claude Code:
+   ```
+   claude mcp add -s user screen-record-bridge -- \
+     ~/git/claude-tools/.venv/bin/python ~/git/claude-tools/screen_record_bridge.py
+   ```
+4. Restart Claude Code / reload the window.
+
+### Notes
+
+- `-pix_fmt yuv420p` passed directly makes ffmpeg demand that pixel format
+  from the avfoundation input itself, which this capture device doesn't
+  support (only `uyvy422`/`yuyv422`/`nv12`/`0rgb`/`bgr0`) and fails
+  instantly. Using `-vf format=yuv420p` instead forces the conversion
+  downstream of capture via swscale, which works.
+- Screen-only, no audio by design — a mic capture would be hot for the
+  whole recording and catch anything said in the room, not just narration
+  over the demo. Revisit if narrated takes end up wanted.
 
 ## youtube-bridge
 
@@ -1855,6 +1921,14 @@ camera.
   (`BAMBU_STUDIO_APP`), not by its registered display name ("Bambu
   Studio") - `open -a "Bambu Studio"` failed right after a fresh install
   because Launch Services hadn't indexed it yet. Also macOS-only.
+- The bridge caches its `Printer` connection for the life of the MCP
+  server process. If the printer's access code gets regenerated (e.g. to
+  clear a stuck FTP login - an FTP `530` that a direct `curl` against the
+  printer resolves but the bridge keeps failing is the tell), editing
+  `~/.bambu/.env` alone won't fix it: `_get_printer()` now reconnects
+  automatically when the on-disk IP/access code/serial no longer match
+  what the cached connection was built with, but the already-running MCP
+  server still needs a restart (or reconnect) to load that fix itself.
 
 ## Roadmap
 
@@ -1884,6 +1958,12 @@ camera.
       auto-escaping reserved characters before every post/update.
 - [x] linkedin-bridge: add `update_linkedin_post` / `delete_linkedin_post` —
       both work with the `w_member_social` scope this app already has.
+- [x] Add `screen-record-bridge`: start/stop/status for a whole-screen,
+      video-only ffmpeg capture Claude drives directly, feeding straight
+      into `youtube-bridge`'s transcribe/cut pipeline. Verified end-to-end
+      (start, 2s capture, clean stop, valid h264 output) on 2026-12-02;
+      fixed a `-pix_fmt` vs. avfoundation input mismatch and a zombie-pid
+      false positive in `stop_recording` found during that test.
 - [x] Add `youtube-bridge`: transcribe/tighten/cut a raw recording, then
       queue it for scheduled upload (YouTube's own `publishAt`, no daemon)
       with source files auto-moved to `posted/`. Upload/OAuth path verified

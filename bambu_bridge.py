@@ -59,6 +59,7 @@ MQTT_READY_TIMEOUT = 10
 VALID_ACTIONS = {"pause", "resume", "stop"}
 
 _PRINTER = None  # cached bambulabs_api.Printer, reused across tool calls
+_PRINTER_CREDS = None  # (ip, access_code, serial) the cached Printer was built with
 
 
 def _log(entry: dict) -> None:
@@ -80,11 +81,11 @@ def _load_credentials() -> dict:
 
 
 def _get_printer():
-    """Return the cached Printer, connecting (MQTT only, no camera - the A1
-    mini has none) on first use."""
-    global _PRINTER
-    if _PRINTER is not None:
-        return _PRINTER
+    """Return the cached Printer, reconnecting if ~/.bambu/.env's
+    IP/access code/serial have changed since the cached one was built (e.g.
+    the printer's access code was regenerated), connecting fresh otherwise
+    (MQTT only, no camera - the A1 mini has none)."""
+    global _PRINTER, _PRINTER_CREDS
 
     creds = _load_credentials()
     missing = [k for k in ("BAMBU_IP", "BAMBU_SERIAL", "BAMBU_ACCESS_CODE") if not creds.get(k)]
@@ -95,9 +96,17 @@ def _get_printer():
             f"and the serial sticker / Settings > Device for the serial number."
         )
 
+    current_creds = (creds["BAMBU_IP"], creds["BAMBU_ACCESS_CODE"], creds["BAMBU_SERIAL"])
+    if _PRINTER is not None:
+        if current_creds == _PRINTER_CREDS:
+            return _PRINTER
+        _PRINTER.mqtt_stop()
+        _PRINTER = None
+        _PRINTER_CREDS = None
+
     import bambulabs_api as bl
 
-    printer = bl.Printer(creds["BAMBU_IP"], creds["BAMBU_ACCESS_CODE"], creds["BAMBU_SERIAL"])
+    printer = bl.Printer(*current_creds)
     printer.mqtt_start()  # skip camera_start(): A1 mini has no camera
 
     deadline = time.time() + MQTT_READY_TIMEOUT
@@ -111,6 +120,7 @@ def _get_printer():
         )
 
     _PRINTER = printer
+    _PRINTER_CREDS = current_creds
     return printer
 
 
