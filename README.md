@@ -156,26 +156,29 @@ calls had failed (four 503s, one 429), which is what this covers.
 
 ## ollama-bridge
 
-Exposes three tools backed by a locally running [Ollama](https://ollama.com)
-instance:
+Still named for Ollama (kept the filename and `OLLAMA_*` env vars so
+nothing importing it had to change), but as of 2026-12-09 it talks to a
+local [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`
+instead, not Ollama. Exposes three tools backed by that local model:
 
 - `prefilter_diff(repo_path, model="qwen2.5-coder:7b")` — runs `git diff` in
-  `repo_path` and sends it to a local Ollama model for a cheap first-pass
+  `repo_path` and sends it to the local model for a cheap first-pass
   triage before spending a `review_diff` (Gemini) call on it. The response
   starts with `CLEAN:` or `FLAGGED:` — only escalate to `review_diff` when
-  it's `FLAGGED`, or when this tool errors (e.g. Ollama isn't running); never
-  skip review outright just because the local pass errored. It reviews
-  untracked (new, not yet `git add`ed) files too, skips lockfiles, minified
-  bundles, images/archives and deleted files, splits a big diff per file
-  (up to 8 chunks) instead of head-truncating it, and treats any reply that
-  isn't a clean `CLEAN`/`FLAGGED` as `FLAGGED` so it fails safe. If more than
-  8 chunks are needed it says so and escalates. `prefilter_recall_test.py`
-  plants 8 real bugs and 4 harmless edits in throwaway repos and reports
-  recall and false positives (2026-09-24: 8/8 caught, 0/4 false positives,
-  needs Ollama running).
+  it's `FLAGGED`, or when this tool errors (e.g. the llama-server isn't
+  running); never skip review outright just because the local pass
+  errored. It reviews untracked (new, not yet `git add`ed) files too,
+  skips lockfiles, minified bundles, images/archives and deleted files,
+  splits a big diff per file (up to 8 chunks) instead of head-truncating
+  it, and treats any reply that isn't a clean `CLEAN`/`FLAGGED` as
+  `FLAGGED` so it fails safe. If more than 8 chunks are needed it says so
+  and escalates. `prefilter_recall_test.py` plants 8 real bugs and 4
+  harmless edits in throwaway repos and reports recall and false positives
+  (2026-09-24, against Ollama: 8/8 caught, 0/4 false positives — not
+  re-run since the llama.cpp swap).
 - `triage_log(repo_path, log_path, model="qwen2.5-coder:7b")` — reads a
   build/test log already written to disk (redirect a failing command's
-  output first, e.g. `cmd > out.log 2>&1`) and sends it to a local Ollama
+  output first, e.g. `cmd > out.log 2>&1`) and sends it to the local
   model to pull out just the root failure (`FILE:`/`ERROR:`/`CONTEXT:`),
   instead of reading the whole raw log directly. Returns `NO FAILURE
   FOUND.` for a clean run. `log_path` must resolve inside `repo_path`
@@ -184,7 +187,7 @@ instance:
 - `triage_transcript(repo_path, transcript_path, model="qwen2.5-coder:7b")`
   — reads a transcript JSON file already written by `youtube-bridge`'s
   `transcribe_video` (a list of `{start, end, text}` segments) and sends it
-  to a local Ollama model to flag likely restarts, filler-heavy stretches,
+  to the local model to flag likely restarts, filler-heavy stretches,
   and dead air, instead of reading the whole transcript closely to spot
   them. Returns `[MM:SS-MM:SS]` timestamps with a one-line reason each, or
   `CLEAN: ...` if nothing stands out. Same `repo_path`/`transcript_path`
@@ -195,14 +198,18 @@ Every call is logged to `ollama_log.jsonl` (gitignored) as an audit trail.
 
 ### Setup
 
-1. Install [Ollama](https://ollama.com) and pull a coding-capable model:
+1. Install [llama.cpp](https://github.com/ggml-org/llama.cpp)
+   (`brew install llama.cpp` on a Mac) and run a `llama-server` with a
+   coding-capable GGUF model loaded, e.g.:
    ```
-   ollama pull qwen2.5-coder:7b
+   llama-server -m qwen2.5-coder-7b.gguf --host 127.0.0.1 --port 8082
    ```
+   Point `OLLAMA_HOST` at it if it's not on the default
+   `http://localhost:8082`.
 2. This tool has no new dependency beyond what's already in
-   `requirements.txt` — it talks to Ollama's local REST API with the
-   standard library's `urllib`, consistent with the rest of this repo's
-   bridges.
+   `requirements.txt` — it talks to the llama-server's OpenAI-compatible
+   `/v1/chat/completions` with the standard library's `urllib`, consistent
+   with the rest of this repo's bridges.
 3. Register the server with Claude Code (user scope):
    ```
    claude mcp add ollama-bridge --scope user -- \
@@ -222,12 +229,13 @@ Every call is logged to `ollama_log.jsonl` (gitignored) as an audit trail.
 - Reuses `review_diff`'s own diff-selection order (vs HEAD, then staged
   `--cached`, then plain unstaged) so both tools always look at the same
   diff.
-- `_call_ollama` sets an explicit `num_ctx: 8192` on every request. Ollama
-  defaults to 2048 regardless of the model's real context length, which
-  would silently left-truncate any diff near `MAX_CONTEXT_CHARS` and drop
-  `PREFILTER_INSTRUCTIONS` entirely — caught by `review_diff` on this
-  tool's own first commit before it ever shipped. `temperature: 0.0` is set
-  alongside it for a more consistent CLEAN/FLAGGED verdict.
+- `num_ctx` is still accepted on `_call_ollama` for backward compatibility,
+  but has no effect anymore — a llama-server's context size is fixed at
+  process start (`-c`), there's no per-request override the way Ollama's
+  `options.num_ctx` had. Size the server's `-c` to cover
+  `MAX_CONTEXT_CHARS`/`LOG_NUM_CTX` yourself when you start it.
+  `temperature: 0.0` is still sent on every request for a consistent
+  CLEAN/FLAGGED verdict.
 - Verified end-to-end against this repo's own pending `README.md` diff on
   2026-07-24: `prefilter_diff` picked up the real diff and returned a
   `CLEAN` verdict from `qwen2.5-coder:7b` running locally — call and
