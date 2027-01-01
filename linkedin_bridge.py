@@ -50,20 +50,69 @@ def _load_credentials() -> dict:
     return env
 
 
-def _linkedin_api_version() -> str:
-    """LinkedIn versions its REST API by month (YYYYMM). A brand-new monthly
-    version isn't always active in production right at the start of that
-    month (observed: current-month requests got a 426 NONEXISTENT_VERSION
-    with LinkedIn's internal date marker for that version in the message),
-    so request the previous month's version instead, it's always already
-    rolled out.
+def _api_version_candidates() -> list[str]:
+    """LinkedIn versions its REST API by month (YYYYMM), but there's no
+    fixed lag between when a new version is cut and when it's actually live
+    (observed: pinning to "previous month" dodged a 426 NONEXISTENT_VERSION
+    for a while, then stopped working once LinkedIn's rollout drifted).
+    Rather than bet on one fixed offset again, return a short ladder of
+    candidates, current month first, stepping back a few months, for
+    _send_with_version_fallback to walk until one is accepted.
     """
     today = datetime.date.today()
-    year, month = today.year, today.month - 1
-    if month == 0:
-        month = 12
-        year -= 1
-    return f"{year:04d}{month:02d}"
+    year, month = today.year, today.month
+    out = []
+    for _ in range(4):
+        out.append(f"{year:04d}{month:02d}")
+        month -= 1
+        if month == 0:
+            month = 12
+            year -= 1
+    return out
+
+
+def _is_nonexistent_version(error_body: str) -> bool:
+    try:
+        return json.loads(error_body).get("code") == "NONEXISTENT_VERSION"
+    except (json.JSONDecodeError, AttributeError):
+        return False
+
+
+class _HTTPFailure(Exception):
+    """Carries a LinkedIn HTTPError's code and body past the version-retry
+    loop so each tool's own except block can log and format it exactly as
+    before."""
+
+    def __init__(self, code: int, body: str):
+        super().__init__(f"{code}: {body}")
+        self.code = code
+        self.body = body
+
+
+def _send_with_version_fallback(build_request):
+    """build_request(version: str) -> urllib.request.Request. Tries each
+    candidate from _api_version_candidates() in turn, setting the
+    Linkedin-Version header to that value. Only retries the next candidate
+    when the response is specifically a 426 NONEXISTENT_VERSION, a
+    header-validation failure that happens before anything is created or
+    changed, so retrying it is safe. Any other outcome, success or a
+    different error, returns or raises immediately without trying further
+    candidates.
+    Returns (status, headers) on success, raises _HTTPFailure otherwise.
+    """
+    last_failure = None
+    for version in _api_version_candidates():
+        req = build_request(version)
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                return resp.status, resp.headers
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")
+            if e.code == 426 and _is_nonexistent_version(body):
+                last_failure = _HTTPFailure(e.code, body)
+                continue
+            raise _HTTPFailure(e.code, body) from None
+    raise last_failure
 
 
 def _extract_urn(post_url_or_urn: str) -> str | None:
@@ -127,20 +176,20 @@ def post_to_linkedin(text: str, visibility: str = "PUBLIC") -> str:
         "isReshareDisabledByAuthor": False,
     }
 
-    req = urllib.request.Request(POSTS_URL, data=json.dumps(body).encode(), method="POST")
-    req.add_header("Authorization", f"Bearer {access_token}")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("X-Restli-Protocol-Version", "2.0.0")
-    req.add_header("Linkedin-Version", _linkedin_api_version())
+    def build_request(version: str) -> urllib.request.Request:
+        req = urllib.request.Request(POSTS_URL, data=json.dumps(body).encode(), method="POST")
+        req.add_header("Authorization", f"Bearer {access_token}")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("X-Restli-Protocol-Version", "2.0.0")
+        req.add_header("Linkedin-Version", version)
+        return req
 
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            post_urn = resp.headers.get("x-restli-id", "")
-            status = resp.status
-    except urllib.error.HTTPError as e:
-        error_body = e.read().decode(errors="replace")
-        _log({"tool": "post_to_linkedin", "text": text, "escaped_text": escaped_text, "visibility": visibility, "error": error_body, "status": e.code})
-        return f"Error posting to LinkedIn ({e.code}): {error_body}"
+        status, headers = _send_with_version_fallback(build_request)
+        post_urn = headers.get("x-restli-id", "")
+    except _HTTPFailure as e:
+        _log({"tool": "post_to_linkedin", "text": text, "escaped_text": escaped_text, "visibility": visibility, "error": e.body, "status": e.code})
+        return f"Error posting to LinkedIn ({e.code}): {e.body}"
     except urllib.error.URLError as e:
         _log({"tool": "post_to_linkedin", "text": text, "escaped_text": escaped_text, "visibility": visibility, "error": str(e)})
         return f"Error posting to LinkedIn: {e}"
@@ -176,20 +225,21 @@ def update_linkedin_post(post_url_or_urn: str, text: str) -> str:
     escaped_text = _escape_little_format(text)
     url = f"{POSTS_URL}/{urllib.parse.quote(urn, safe='')}"
     body = json.dumps({"patch": {"$set": {"commentary": escaped_text}}}).encode()
-    req = urllib.request.Request(url, data=body, method="POST")
-    req.add_header("Authorization", f"Bearer {access_token}")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("X-Restli-Protocol-Version", "2.0.0")
-    req.add_header("Linkedin-Version", _linkedin_api_version())
-    req.add_header("X-RestLi-Method", "PARTIAL_UPDATE")
+
+    def build_request(version: str) -> urllib.request.Request:
+        req = urllib.request.Request(url, data=body, method="POST")
+        req.add_header("Authorization", f"Bearer {access_token}")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("X-Restli-Protocol-Version", "2.0.0")
+        req.add_header("Linkedin-Version", version)
+        req.add_header("X-RestLi-Method", "PARTIAL_UPDATE")
+        return req
 
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            status = resp.status
-    except urllib.error.HTTPError as e:
-        error_body = e.read().decode(errors="replace")
-        _log({"tool": "update_linkedin_post", "urn": urn, "text": text, "escaped_text": escaped_text, "error": error_body, "status": e.code})
-        return f"Error updating LinkedIn post ({e.code}): {error_body}"
+        status, _headers = _send_with_version_fallback(build_request)
+    except _HTTPFailure as e:
+        _log({"tool": "update_linkedin_post", "urn": urn, "text": text, "escaped_text": escaped_text, "error": e.body, "status": e.code})
+        return f"Error updating LinkedIn post ({e.code}): {e.body}"
     except urllib.error.URLError as e:
         _log({"tool": "update_linkedin_post", "urn": urn, "text": text, "escaped_text": escaped_text, "error": str(e)})
         return f"Error updating LinkedIn post: {e}"
@@ -217,18 +267,19 @@ def delete_linkedin_post(post_url_or_urn: str) -> str:
         return f"Error: LINKEDIN_ACCESS_TOKEN not found in {ENV_FILE}. Run linkedin_oauth_setup.py first."
 
     url = f"{POSTS_URL}/{urllib.parse.quote(urn, safe='')}"
-    req = urllib.request.Request(url, method="DELETE")
-    req.add_header("Authorization", f"Bearer {access_token}")
-    req.add_header("X-Restli-Protocol-Version", "2.0.0")
-    req.add_header("Linkedin-Version", _linkedin_api_version())
+
+    def build_request(version: str) -> urllib.request.Request:
+        req = urllib.request.Request(url, method="DELETE")
+        req.add_header("Authorization", f"Bearer {access_token}")
+        req.add_header("X-Restli-Protocol-Version", "2.0.0")
+        req.add_header("Linkedin-Version", version)
+        return req
 
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            status = resp.status
-    except urllib.error.HTTPError as e:
-        error_body = e.read().decode(errors="replace")
-        _log({"tool": "delete_linkedin_post", "urn": urn, "error": error_body, "status": e.code})
-        return f"Error deleting LinkedIn post ({e.code}): {error_body}"
+        status, _headers = _send_with_version_fallback(build_request)
+    except _HTTPFailure as e:
+        _log({"tool": "delete_linkedin_post", "urn": urn, "error": e.body, "status": e.code})
+        return f"Error deleting LinkedIn post ({e.code}): {e.body}"
     except urllib.error.URLError as e:
         _log({"tool": "delete_linkedin_post", "urn": urn, "error": str(e)})
         return f"Error deleting LinkedIn post: {e}"
